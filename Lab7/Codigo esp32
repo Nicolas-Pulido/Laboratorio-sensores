@@ -1,21 +1,27 @@
 #include <Arduino.h>
 #include <Wire.h>
-#include <LiquidCrystal_I2C.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 
-// --- CONFIGURACIÓN DE LA PANTALLA LCD I2C ---
-LiquidCrystal_I2C lcd(0x27, 16, 2);
+// --- CONFIGURACIÓN DE LA PANTALLA OLED SSD1306 ---
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET    -1       // Pin de reset compartido (-1 si no se usa)
+#define SCREEN_ADDRESS 0x3C    // Dirección I2C estándar (prueba 0x3D si no enciende)
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
 // --- PINES DE HARDWARE ---
-const int PIN_TRIG   = 5;   // Trigger del HC-SR04
-const int PIN_ECHO   = 18;  // Echo del HC-SR04
-const int PIN_SHARP  = 2;  // Pin analógico ADC1 para el GP2Y0A41SK0F
-const int PIN_BOTON  = 4;   // Pin para el botón de conmutación
+const int PIN_TRIG   = 5;    // Trigger del HC-SR04
+const int PIN_ECHO   = 18;   // Echo del HC-SR04
+const int PIN_SHARP  = 2;    // Pin analógico ADC1 para el GP2Y0A41SK0F
+const int PIN_BOTON  = 4;    // Pin para el botón de conmutación
 
 // --- PARÁMETROS GEOMÉTRICOS DEL TARRO (CONO TRUNCADO) ---
-const float R1 = 4.4725;      // Radio inferior (cm)
-const float R2 = 5.8300;      // Radio superior (cm)
+const float R1 = 5.8300;      // Radio inferior (cm)
+const float R2 = 4.4725;      // Radio superior (cm)
 const float H_TARRO = 28.7;   // Altura total del tarro (cm)
-const float DISTANCIA_FONDO = 30.5; // cm (Actualizado: nueva distancia al fondo con sensores elevados)
+const float DISTANCIA_FONDO = 30.64; // cm
 
 // --- VARIABLES DE ESTADO ---
 enum ModoSensor { MODO_ULTRASONIDO, MODO_INFRARROJO };
@@ -56,6 +62,7 @@ void medirHCSR04(float &tiempoMS, float &distanciaCM, float &volumen) {
     volumen = calcularVolumenCono(h);
   }
 }
+
 // --- MEDICIÓN SHARP GP2Y0A41SK0F ---
 void medirSharp(float &voltaje, float &distanciaCM, float &volumen) {
   long sumaADC = 0;
@@ -69,9 +76,8 @@ void medirSharp(float &voltaje, float &distanciaCM, float &volumen) {
   voltaje = adcPromedio * (3.3 / 4095.0);
   if (voltaje < 0.35) voltaje = 0.35;
   
-  // Subimos el umbral a 0.66 V para atrapar tus lecturas en vacío (que llegan a 0.655 V)
   if (voltaje <= 0.66) {
-    distanciaCM = DISTANCIA_FONDO; // 30.5 cm -> Esto hará que el volumen sea exactamente 0
+    distanciaCM = DISTANCIA_FONDO; 
   } else {
     distanciaCM = 12.08 * pow(voltaje, -1.058);
   }
@@ -83,7 +89,7 @@ void medirSharp(float &voltaje, float &distanciaCM, float &volumen) {
 void setup() {
   Serial.begin(115200);
 
-  // Inicializar bus I2C forzando pines SDA (21) y SCL (22) del ESP32
+  // Inicializar bus I2C en pines SDA (21) y SCL (22) del ESP32
   Wire.begin(21, 22);
 
   pinMode(PIN_TRIG, OUTPUT);
@@ -94,21 +100,27 @@ void setup() {
   analogSetAttenuation(ADC_11db);
   digitalWrite(PIN_TRIG, LOW);
 
-  // Inicializar la pantalla LCD
-  lcd.init();                        
-  lcd.backlight(); 
+  // Inicializar la pantalla OLED
+  if(!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
+    Serial.println(F("Falla al asignar memoria para SSD1306"));
+    for(;;);
+  }
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
   
-  lcd.setCursor(0, 0);
-  lcd.print("Iniciando Sistema");
-  lcd.setCursor(0, 1);
-  lcd.print("Tarro Conico v1.0");
+  display.setCursor(0, 10);
+  display.print(F("Iniciando Sistema..."));
+  display.setCursor(0, 30);
+  display.print(F("Tarro Conico v1.0"));
+  display.display();
   
   Serial.println("=============================================");
   Serial.println(" Sistema de Medicion de Volumen Iniciado");
   Serial.println("=============================================");
   
   delay(2000);
-  lcd.clear();
 }
 
 void loop() {
@@ -126,7 +138,6 @@ void loop() {
       } else {
         modoActual = MODO_ULTRASONIDO;
       }
-      lcd.clear();
       
       Serial.println("\n---------------------------------------------");
       Serial.print(">>> SENSOR CAMBIADO A: ");
@@ -137,23 +148,34 @@ void loop() {
   }
   estadoBotonAnterior = lecturaBoton;
 
-  // 2. Adquisición y Muestra de Datos según el modo activo
+  // 2. Limpiar buffer de pantalla antes de dibujar el nuevo frame
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  // 3. Adquisición y Muestra de Datos según el modo activo
   if (modoActual == MODO_ULTRASONIDO) {
     float tiempoMS, distCM, volumen;
     medirHCSR04(tiempoMS, distCM, volumen);
 
-    // Mostrar en LCD 16x2
-    lcd.setCursor(0, 0);
-    lcd.print("HC: ");
-    lcd.print(distCM, 1);
-    lcd.print("cm  T:");
-    lcd.print((int)tiempoMS);
-    lcd.print("ms");
+    // --- Mostrar en OLED 128x64 ---
+    display.setCursor(0, 0);
+    display.print(F("SENSOR: HC-SR04"));
 
-    lcd.setCursor(0, 1);
-    lcd.print("Vol:");
-    lcd.print(volumen, 1);
-    lcd.print(" cm3     ");
+    display.setCursor(0, 18);
+    display.print(F("Dist:   "));
+    display.print(distCM, 1);
+    display.print(F(" cm"));
+
+    display.setCursor(0, 32);
+    display.print(F("Tiempo: "));
+    display.print((int)tiempoMS);
+    display.print(F(" ms"));
+
+    display.setCursor(0, 48);
+    display.print(F("Vol:    "));
+    display.print(volumen, 1);
+    display.print(F(" cm3"));
 
     // Mostrar en Monitor Serie
     Serial.print("[ULTRASONIDO] Distancia: ");
@@ -168,16 +190,24 @@ void loop() {
     float voltaje, distCM, volumen;
     medirSharp(voltaje, distCM, volumen);
 
-    // Mostrar en LCD 16x2
-    lcd.setCursor(0, 0);
-    lcd.print("SHARP: ");
-    lcd.print(distCM, 1);
-    lcd.print("cm   ");
+    // --- Mostrar en OLED 128x64 ---
+    display.setCursor(0, 0);
+    display.print(F("SENSOR: SHARP IR"));
 
-    lcd.setCursor(0, 1);
-    lcd.print("Vol:");
-    lcd.print(volumen, 1);
-    lcd.print(" cm3     ");
+    display.setCursor(0, 18);
+    display.print(F("Dist:   "));
+    display.print(distCM, 1);
+    display.print(F(" cm"));
+
+    display.setCursor(0, 32);
+    display.print(F("Volt:   "));
+    display.print(voltaje, 3);
+    display.print(F(" V"));
+
+    display.setCursor(0, 48);
+    display.print(F("Vol:    "));
+    display.print(volumen, 1);
+    display.print(F(" cm3"));
 
     // Mostrar en Monitor Serie
     Serial.print("[SHARP IR] Voltaje: ");
@@ -188,6 +218,9 @@ void loop() {
     Serial.print(volumen, 1);
     Serial.println(" cm3");
   }
+
+  // Enviar los datos dibujados a la pantalla OLED física
+  display.display();
 
   delay(400); 
 }
