@@ -1,0 +1,52 @@
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+
+#define CANAL 1
+
+typedef struct __attribute__((packed)) {
+  uint32_t n;
+  float tempDS;
+  float tempBMP;
+  float presion_hPa;
+  float luz_pct;
+  float viento_kmh;
+  float vmotor_mV;
+} Paquete;
+
+Paquete ultimo;
+volatile bool hayDato = false;
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+void alRecibir(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+#else
+void alRecibir(const uint8_t *mac, const uint8_t *data, int len) {
+#endif
+  if (len == sizeof(Paquete)) {
+    memcpy(&ultimo, data, len);
+    hayDato = true;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  WiFi.mode(WIFI_STA);
+  esp_wifi_set_channel(CANAL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("# Error iniciando ESP-NOW");
+    while (1) delay(10);
+  }
+  esp_now_register_recv_cb(alRecibir);
+  Serial.println("# Receptor listo");
+}
+
+void loop() {
+  if (hayDato) {
+    Paquete p = ultimo;
+    hayDato = false;
+    // Formato CSV para MATLAB: D,n,tempDS,tempBMP,presion,luz,viento,vmotor
+    Serial.printf("D,%lu,%.2f,%.2f,%.2f,%.1f,%.2f,%.3f\n",
+                  (unsigned long)p.n, p.tempDS, p.tempBMP, p.presion_hPa,
+                  p.luz_pct, p.viento_kmh, p.vmotor_mV);
+  }
+}
