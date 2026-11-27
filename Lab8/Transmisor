@@ -1,0 +1,121 @@
+#include <Wire.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <Adafruit_BMP280.h>
+
+// ---------- Pines (todos en ADC1, compatibles con ESP-NOW) ----------
+#define LDR_PIN      34
+#define ONE_WIRE_BUS 4
+#define INA_OUT_PIN  35
+#define INA_REF_PIN  32
+#define CANAL        1
+
+// ---------- Anemómetro ----------
+const float GANANCIA  = 1.0 + 50000.0 / 1200.0; // RG = 1.2k -> 42.67
+const float PENDIENTE = 0.6;   // mV por km/h  (8mV@15, 11mV@20)
+const float OFFSET_MV = -1.0;  // mV extrapolado a 0 km/h
+const float UMBRAL_MV = 0.3;   // menos de esto = viento 0
+float ceroINA_mV = 0;          // offset del INA medido al arrancar
+
+uint8_t receptorMAC[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}; // broadcast
+
+typedef struct __attribute__((packed)) {
+  uint32_t n;
+  float tempDS;
+  float tempBMP;
+  float presion_hPa;
+  float luz_pct;
+  float viento_kmh;
+  float vmotor_mV;
+} Paquete;
+
+Paquete pkt;
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature ds18b20(&oneWire);
+Adafruit_BMP280 bmp;
+
+float leerVmotor_mV() {
+  const int N = 64;
+  uint32_t sOut = 0, sRef = 0;
+  for (int i = 0; i < N; i++) {
+    sOut += analogReadMilliVolts(INA_OUT_PIN);
+    sRef += analogReadMilliVolts(INA_REF_PIN);
+  }
+  return ((float)sOut - (float)sRef) / N / GANANCIA;
+}
+
+float calcularViento(float vin_mV) {
+  if (vin_mV < UMBRAL_MV) return 0.0;
+  return (vin_mV - OFFSET_MV) / PENDIENTE;
+}
+
+float leerLuz() {
+  const int N = 32;
+  uint32_t s = 0;
+  for (int i = 0; i < N; i++) s += analogRead(LDR_PIN);
+  float pct = (s / (float)N) * 100.0 / 4095.0;
+  return pct;            // si sale al revés (más luz = menos %), usa: 100.0 - pct
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  ds18b20.begin();
+
+  if (!bmp.begin(0x76)) {
+    Serial.println("No se encontró BMP280 en 0x76 (prueba 0x77)");
+    while (1) delay(10);
+  }
+  // Sobremuestreo + filtro: lectura de presión mucho más estable
+  bmp.setSampling(Adafruit_BMP280::MODE_NORMAL,
+                  Adafruit_BMP280::SAMPLING_X2,
+                  Adafruit_BMP280::SAMPLING_X16,
+                  Adafruit_BMP280::FILTER_X16,
+                  Adafruit_BMP280::STANDBY_MS_500);
+
+  // Auto-cero del INA: ¡el anemómetro debe estar QUIETO al encender!
+  float s = 0;
+  for (int i = 0; i < 20; i++) { s += leerVmotor_mV(); delay(20); }
+  ceroINA_mV = s / 20.0;
+  Serial.printf("Cero INA: %.3f mV\n", ceroINA_mV);
+
+  // ESP-NOW
+  WiFi.mode(WIFI_STA);
+  esp_wifi_set_channel(CANAL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("Error iniciando ESP-NOW");
+    while (1) delay(10);
+  }
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, receptorMAC, 6);
+  peer.channel = 0;
+  peer.encrypt = false;
+  esp_now_add_peer(&peer);
+}
+
+void loop() {
+  pkt.n++;
+
+  ds18b20.requestTemperatures();
+  float t = ds18b20.getTempCByIndex(0);
+  pkt.tempDS = (t == DEVICE_DISCONNECTED_C) ? NAN : t;
+
+  pkt.tempBMP     = bmp.readTemperature();
+  pkt.presion_hPa = bmp.readPressure() / 100.0F;
+  pkt.luz_pct     = leerLuz();
+  pkt.vmotor_mV   = leerVmotor_mV() - ceroINA_mV;
+  pkt.viento_kmh  = calcularViento(pkt.vmotor_mV);
+
+  esp_err_t r = esp_now_send(receptorMAC, (uint8_t *)&pkt, sizeof(pkt));
+
+  Serial.printf("#%lu T=%.2f P=%.2f Luz=%.1f%% V=%.2fkm/h (%.2fmV) %s\n",
+                (unsigned long)pkt.n, pkt.tempDS, pkt.presion_hPa, pkt.luz_pct,
+                pkt.viento_kmh, pkt.vmotor_mV, r == ESP_OK ? "OK" : "ERR");
+  delay(250);   // + ~750 ms del DS18B20 ≈ 1 muestra por segundo
+}
