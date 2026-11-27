@@ -1,0 +1,117 @@
+%% Estación meteorológica ESP-NOW -> MATLAB
+clear; clc;
+
+% ================== CONFIGURACIÓN ==================
+PUERTO      = "COM5";       % <-- tu puerto
+BAUD        = 115200;
+LAT         = 0.0;          % <-- tu latitud  (Google Maps: clic derecho)
+LON         = 0.0;          % <-- tu longitud
+MODO_P0     = "internet";   % "internet" | "calibracion" | "fijo"
+ALT_REF     = 2649.92;      % solo para modo "calibracion"
+P0_FIJO     = 1013.25;      % respaldo si no hay internet
+REFRESCO_P0 = 15*60;        % actualizar presión de internet cada 15 min
+VENTANA     = 600;          % segundos visibles en las gráficas
+% ===================================================
+
+sp = serialport(PUERTO, BAUD, "Timeout", 5);
+configureTerminator(sp, "LF");
+flush(sp);
+
+% ---------- Figura ----------
+fig = figure("Name", "Estación meteorológica", "Color", "w", ...
+             "Position", [100 100 1100 700]);
+tl = tiledlayout(fig, 2, 2, "TileSpacing", "compact", "Padding", "compact");
+etiquetas = ["Temperatura (°C)", "Viento (km/h)", "Luz (%)", "Altitud (msnm)"];
+colores   = [0.85 0.33 0.10; 0.00 0.45 0.74; 0.93 0.69 0.13; 0.47 0.67 0.19];
+for k = 1:4
+    ax(k) = nexttile(tl);
+    h(k)  = animatedline(ax(k), "Color", colores(k,:), "LineWidth", 1.6);
+    grid(ax(k), "on");
+    xlabel(ax(k), "Tiempo (s)");
+    ylabel(ax(k), etiquetas(k));
+end
+ylim(ax(3), [0 100]);
+ylim(ax(2), [0 inf]);
+
+% ---------- Variables ----------
+datos  = zeros(0, 8);   % t, tempDS, tempBMP, P, luz, viento, alt, P0
+t0     = tic;
+P0     = NaN;
+tUltP0 = -inf;
+bufCal = [];
+if MODO_P0 == "fijo", P0 = P0_FIJO; end
+
+disp("Recibiendo datos... cierra la ventana para terminar.");
+
+% ---------- Bucle principal ----------
+while isvalid(fig)
+    linea = readline(sp);
+    if ~isvalid(fig), break; end
+    if isempty(linea) || ~startsWith(linea, "D,"), continue; end
+
+    v = str2double(split(strtrim(linea), ","));
+    if numel(v) ~= 8, continue; end
+
+    tempDS = v(3); tempBMP = v(4); P = v(5);
+    luz    = v(6); viento  = v(7);
+    t      = toc(t0);
+
+    % ---- Compensación de presión a nivel del mar (P0) ----
+    switch MODO_P0
+        case "internet"
+            if t - tUltP0 > REFRESCO_P0
+                try
+                    P0 = obtenerP0(LAT, LON);
+                    fprintf("P0 actualizada desde internet: %.2f hPa\n", P0);
+                catch ME
+                    warning("No se pudo obtener P0: %s", ME.message);
+                    if isnan(P0), P0 = P0_FIJO; end
+                end
+                tUltP0 = t;
+            end
+        case "calibracion"
+            if numel(bufCal) < 10          % promedia las 10 primeras lecturas
+                bufCal(end+1) = P;
+                P0 = mean(bufCal) / (1 - ALT_REF/44330)^5.255;
+            end
+    end
+
+    alt = 44330 * (1 - (P / P0)^(1/5.255));
+
+    % ---- Gráficas ----
+    addpoints(h(1), t, tempDS);
+    addpoints(h(2), t, viento);
+    addpoints(h(3), t, luz);
+    addpoints(h(4), t, alt);
+
+    title(ax(1), sprintf("DS18B20: %.2f °C", tempDS));
+    title(ax(2), sprintf("Viento: %.1f km/h", viento));
+    title(ax(3), sprintf("Luz: %.1f %%", luz));
+    title(ax(4), sprintf("Altitud: %.1f msnm  (P=%.1f hPa, P0=%.1f hPa)", alt, P, P0));
+
+    xl = [max(0, t - VENTANA), max(t, 10)];
+    for k = 1:4, xlim(ax(k), xl); end
+    drawnow limitrate;
+
+    datos(end+1, :) = [t tempDS tempBMP P luz viento alt P0]; %#ok<SAGROW>
+end
+
+% ---------- Guardar y cerrar ----------
+clear sp
+if ~isempty(datos)
+    T = array2table(datos, "VariableNames", ...
+        ["t_s","TempDS_C","TempBMP_C","Presion_hPa","Luz_pct","Viento_kmh","Altitud_m","P0_hPa"]);
+    nombre = "estacion_" + string(datetime("now", "Format", "yyyyMMdd_HHmmss")) + ".csv";
+    writetable(T, nombre);
+    fprintf("Datos guardados en %s (%d muestras)\n", nombre, height(T));
+end
+
+% ================== FUNCIONES ==================
+function P0 = obtenerP0(lat, lon)
+    % Presión real a nivel del mar (QNH) en tu ubicación, servicio gratuito Open-Meteo
+    d = webread("https://api.open-meteo.com/v1/forecast", ...
+                "latitude", lat, "longitude", lon, ...
+                "current", "pressure_msl", ...
+                weboptions("Timeout", 10));
+    P0 = d.current.pressure_msl;
+end
